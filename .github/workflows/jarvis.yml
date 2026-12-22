@@ -1,0 +1,157 @@
+name: Criar APK do Jarvis
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Criar o projeto
+        run: |
+          mkdir -p app/src/main/java/com/meu/jarvis
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.meu.jarvis'
+              compileSdk 35
+              defaultConfig { applicationId 'com.meu.jarvis'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Jarvis" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".Main" android:exported="true" android:launchMode="singleTask">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.ASSIST"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/meu/jarvis/Main.java <<'EOF'
+          package com.meu.jarvis;
+          import android.app.Activity;
+          import android.content.*;
+          import android.os.Bundle;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import org.json.*;
+
+          public class Main extends Activity {
+              TextView saida;
+              EditText chave;
+              TextToSpeech voz;
+              SharedPreferences dados;
+
+              @Override public void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  dados = getSharedPreferences("jarvis", MODE_PRIVATE);
+                  LinearLayout tela = new LinearLayout(this);
+                  tela.setOrientation(LinearLayout.VERTICAL);
+                  tela.setPadding(40, 120, 40, 60);
+                  chave = new EditText(this);
+                  chave.setHint("Cole sua chave do Gemini");
+                  chave.setSingleLine(true);
+                  chave.setInputType(129);
+                  chave.setText(dados.getString("chave", ""));
+                  saida = new TextView(this);
+                  saida.setTextSize(20);
+                  saida.setText("Toque em Falar.");
+                  ScrollView rolagem = new ScrollView(this);
+                  rolagem.addView(saida);
+                  Button falar = new Button(this);
+                  falar.setText("Falar");
+                  falar.setOnClickListener(v -> ouvir());
+                  tela.addView(chave);
+                  tela.addView(rolagem, new LinearLayout.LayoutParams(-1, 0, 1));
+                  tela.addView(falar);
+                  setContentView(tela);
+                  voz = new TextToSpeech(this, s -> {
+                      if (s == TextToSpeech.SUCCESS) voz.setLanguage(new Locale("pt", "BR"));
+                  });
+                  if (Intent.ACTION_ASSIST.equals(getIntent().getAction())) ouvir();
+              }
+
+              @Override protected void onNewIntent(Intent i) {
+                  super.onNewIntent(i);
+                  if (Intent.ACTION_ASSIST.equals(i.getAction())) ouvir();
+              }
+
+              void ouvir() {
+                  voz_parar();
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR");
+                  try { startActivityForResult(i, 1); }
+                  catch (ActivityNotFoundException e) { saida.setText("Sem reconhecimento de voz no aparelho."); }
+              }
+
+              void voz_parar() { if (voz != null) voz.stop(); }
+
+              @Override protected void onActivityResult(int pedido, int res, Intent d) {
+                  super.onActivityResult(pedido, res, d);
+                  if (res != RESULT_OK || d == null) return;
+                  String texto = d.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).get(0);
+                  String k = chave.getText().toString().trim();
+                  dados.edit().putString("chave", k).apply();
+                  saida.setText("Você: " + texto + "\n\nPensando...");
+                  new Thread(() -> {
+                      String resposta;
+                      try { resposta = perguntar(texto, k); }
+                      catch (Exception e) { resposta = "Não deu certo: " + e.getMessage(); }
+                      String r = resposta;
+                      runOnUiThread(() -> {
+                          saida.setText("Você: " + texto + "\n\nJarvis: " + r);
+                          voz.speak(r, TextToSpeech.QUEUE_FLUSH, null, "r");
+                      });
+                  }).start();
+              }
+
+              String perguntar(String texto, String k) throws Exception {
+                  URL url = new URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent");
+                  HttpURLConnection c = (HttpURLConnection) url.openConnection();
+                  c.setRequestMethod("POST");
+                  c.setRequestProperty("Content-Type", "application/json");
+                  c.setRequestProperty("x-goog-api-key", k);
+                  c.setDoOutput(true);
+                  JSONObject parte = new JSONObject().put("text", "Responda em português, curto, sem markdown. " + texto);
+                  JSONObject corpo = new JSONObject().put("contents", new JSONArray().put(
+                      new JSONObject().put("parts", new JSONArray().put(parte))));
+                  try (OutputStream o = c.getOutputStream()) { o.write(corpo.toString().getBytes("UTF-8")); }
+                  int codigo = c.getResponseCode();
+                  if (codigo != 200) throw new IOException("erro " + codigo + " (confira a chave)");
+                  try (Scanner s = new Scanner(c.getInputStream(), "UTF-8").useDelimiter("\\A")) {
+                      return new JSONObject(s.next()).getJSONArray("candidates").getJSONObject(0)
+                          .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text");
+                  }
+              }
+
+              @Override protected void onDestroy() { if (voz != null) voz.shutdown(); super.onDestroy(); }
+          }
+          EOF
+      - name: Compilar
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
